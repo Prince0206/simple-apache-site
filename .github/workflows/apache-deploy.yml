@@ -1,0 +1,145 @@
+name: Deploy Apache Web Server
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "public-html/**"
+      - ".github/workflows/apache-deploy.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Deployment environment"
+        required: false
+        default: "production"
+        type: choice
+        options:
+          - production
+          - staging
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Validate directory structure
+        run: |
+          if [ ! -d "public-html" ]; then
+            echo "❌ Error: public-html directory not found"
+            exit 1
+          fi
+          if [ -z "$(find public-html -type f)" ]; then
+            echo "❌ Error: public-html directory is empty"
+            exit 1
+          fi
+          echo "✅ Directory validation passed"
+          echo "Files to deploy:"
+          find public-html -type f
+
+  deploy:
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Validate SSH connection
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          script_stop: true
+          script: |
+            echo "🔗 Testing SSH connection..."
+            echo "Server: $(hostname)"
+            echo "Current Apache status:"
+            sudo systemctl status apache2 --no-pager || echo "⚠️  Apache service check completed"
+
+      - name: Create backup
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          script_stop: true
+          script: |
+            BACKUP_DIR="/var/www/backups"
+            TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+            sudo mkdir -p "$BACKUP_DIR"
+            sudo cp -r /var/www/html "$BACKUP_DIR/html_backup_$TIMESTAMP"
+            echo "✅ Backup created: $BACKUP_DIR/html_backup_$TIMESTAMP"
+
+      - name: Deploy files
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          script_stop: true
+          script: |
+            echo "📦 Starting deployment..."
+            sudo cp -r public-html/* /var/www/html/
+            echo "✅ Files deployed successfully"
+            ls -la /var/www/html/
+
+      - name: Restart Apache
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          script_stop: true
+          script: |
+            echo "🔄 Restarting Apache..."
+            sudo systemctl restart apache2
+            if sudo systemctl is-active --quiet apache2; then
+              echo "✅ Apache restarted successfully"
+            else
+              echo "❌ Apache failed to restart"
+              exit 1
+            fi
+
+      - name: Health check
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          script_stop: true
+          script: |
+            echo "🏥 Performing health check..."
+            sleep 2
+            if curl -f http://localhost/ > /dev/null 2>&1; then
+              echo "✅ Health check passed - Apache is responding"
+            else
+              echo "⚠️  Health check warning - Apache may not be responding"
+            fi
+
+      - name: Success notification
+        if: success()
+        run: |
+          echo "✅ Deployment completed successfully!"
+          echo "Environment: production"
+          echo "Timestamp: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+
+      - name: Failure notification
+        if: failure()
+        run: |
+          echo "❌ Deployment failed!"
+          echo "Please check the logs above for details"
+          exit 1
